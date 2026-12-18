@@ -1,0 +1,264 @@
+================================================================================
+CAREERPILOT AI — ALGORITHMS LITERATURE SURVEY & CODEBASE MAPPING
+================================================================================
+Generated: 2026-12-18
+Project: CareerPilot AI (c:\Users\sanju\OneDrive\Desktop\prompt el)
+Downloaded Reference Papers Folder: papers\
+
+--------------------------------------------------------------------------------
+1. OVERVIEW & WHERE EACH ALGORITHM IS USED IN THIS PROJECT
+--------------------------------------------------------------------------------
+CareerPilot AI combines four core AI/ML and retrieval algorithms across resume
+parsing, job matching, recruitment email triage, and reinforcement alignment:
+
++----+------------------------------------------+-----------------------------------------------+
+| #  | Algorithm / Technique                    | Exact Location in Codebase                    |
++----+------------------------------------------+-----------------------------------------------+
+| 1  | Dense Bi-Encoder Embeddings              | backend\app\services\embeddings.py            |
+|    | (BAAI/bge-small-en-v1.5, 384-dim)        |   - get_embedding_model()        (lines 15-27)|
+|    | + Chunked Mean Pooling                   |   - _chunk_text()                (lines 30-47)|
+|    | + Cosine Similarity                      |   - embed_documents_batch()      (lines 58-96)|
+|    | + pgvector Similarity Retrieval          |   - cosine_similarity()         (lines 99-110)|
+|    |                                          | backend\app\services\job_matching.py          |
+|    |                                          |   - score_job_for_candidate()   (lines 63-143)|
+|    |                                          | backend\app\services\job_ingestion.py         |
+|    |                                          |   - batch job embedding cache   (line 14, ...) |
+|    |                                          | supabase\migrations\004_full_stack_extensions |
+|    |                                          |   - vector(384) & match_jobs_by_embedding RPC |
++----+------------------------------------------+-----------------------------------------------+
+| 2  | Multi-Signal Hybrid Job Ranking          | backend\app\services\job_matching.py          |
+|    | (0.55 Semantic + 0.25 Skill Overlap      |   - _experience_compatibility()  (lines 18-27)|
+|    |  + 0.10 Experience + 0.10 Location)      |   - _location_compatibility()    (lines 30-60)|
+|    | + Explainable Weighted ATS Rubric        |   - score_job_for_candidate()   (lines 63-143)|
+|    |   (25/20/15/15/15/10 Feature Weights)    | backend\app\services\resume_intelligence.py   |
+|    |                                          |   - analyze_extracted_resume_text()           |
++----+------------------------------------------+-----------------------------------------------+
+| 3  | Group Relative Policy Optimization       | ml\grpo\train_grpo.py                         |
+|    | (GRPO) + PEFT LoRA & Verifiable Rewards  |   - GRPOTrainer + GRPOConfig + LoraConfig     |
+|    | (Supported by Gemini Structured JSON &   | ml\grpo\rewards.py                            |
+|    |  spaCy en_core_web_sm NER extraction)    |   - 5 deterministic verifiable reward funcs   |
+|    |                                          | ml\grpo\baselines.py & ml\grpo\evaluate.py    |
+|    |                                          | backend\app\services\email_intelligence.py    |
++----+------------------------------------------+-----------------------------------------------+
+| 4  | Live ATS Feed Ingestion & Normalization  | backend\app\services\job_ingestion.py         |
+|    | (Greenhouse, Lever, Ashby, SmartRecruit- |   - VERIFIED_ATS_SOURCES         (lines 18-40)|
+|    |  ers parsing, dedup, skill taxonomy)     |   - ingest_verified_jobs() & hash deduplication|
++----+------------------------------------------+-----------------------------------------------+
+
+
+--------------------------------------------------------------------------------
+2. ALGORITHM 1: DENSE BI-ENCODER EMBEDDINGS & COSINE SIMILARITY
+--------------------------------------------------------------------------------
+A. How CareerPilot AI Uses It
+----------------------------
+In backend\app\services\embeddings.py:
+- Model: `BAAI/bge-small-en-v1.5` loaded via `sentence-transformers` (384 dims).
+- Long-Text Handling (`_chunk_text`, lines 30-47): Standard transformer bi-encoders
+  silently truncate inputs beyond 512 tokens (~350-400 words). CareerPilot AI
+  splits long resumes and job descriptions into overlapping windows of 280 words
+  with a 60-word overlap (`step = 220`), encodes all windows with
+  `normalize_embeddings=True`, averages the window vectors (`np.mean`), and
+  L2-normalizes the pooled vector (`pooled / ||pooled||_2`).
+- Cosine Similarity (`cosine_similarity`, lines 99-110): Computes
+      cos(a, b) = (a . b) / (||a||_2 * ||b||_2)
+  clamped to [0.0, 1.0]. Job embeddings are precomputed once during ingestion in
+  backend\app\services\job_ingestion.py and cached in PostgreSQL (`vector(384)`) /
+  SQLite so ranking queries never recompute job embeddings per request.
+
+B. Recent Literature Review
+---------------------------
+[Paper 1 - Downloaded PDF: papers\01_semantic_candidate_job_matching_bge_cosine_2026.pdf]
+Title:   Semantic Candidate-Job Matching: A Comparative Evaluation of Dense
+         Embedding Models in Hybrid Retrieval
+Authors: Sai Yashwant, Siddhartha Jain, Anurag Dubey, Samaroha Chatterjee,
+         Gantala Thulsiram
+Date:    September 20, 2026 (arXiv:2609.23307v1)
+URL:     https://arxiv.org/abs/2609.23307v1
+
+Summary & Key Findings:
+- Investigates dense bi-encoder embedding models in real high-volume staffing
+  and candidate-job matching pipelines.
+- Shows that general-purpose embedding benchmarks do not always reflect hiring
+  constraints: raw resumes and noisy job descriptions create vocabulary drift.
+- Evaluates dense vector similarity combined with structured search text and
+  full-text retrieval fused via Reciprocal Rank Fusion (RRF), comparing
+  contrastive objectives such as Cached Multiple Negatives Ranking Loss (MNRL)
+  and AnglE/CoSENT-style optimization.
+- Connection to CareerPilot AI: Validates our design choice to encode clean,
+  structured resume/job representations into L2-normalized dense embeddings and
+  pair cosine similarity with structured keyword/skill signals rather than relying
+  solely on unconstrained semantic distance.
+
+
+--------------------------------------------------------------------------------
+3. ALGORITHM 2: MULTI-SIGNAL HYBRID RANKING & EXPLAINABLE WEIGHTED SCORING
+--------------------------------------------------------------------------------
+A. How CareerPilot AI Uses It
+----------------------------
+1) Hybrid Job Recommendation (`score_job_for_candidate` in
+   backend\app\services\job_matching.py, lines 118-124):
+       Final Score = 0.55 * Semantic Similarity (cosine similarity via BGE)
+                   + 0.25 * Technical Skill Overlap (|matched| / |required|)
+                   + 0.10 * Experience Compatibility (_experience_compatibility)
+                   + 0.10 * Location & Work Mode Compatibility (_location_compatibility)
+   Outputs an auditable, factor-by-factor breakdown (`matched_skills`,
+   `missing_skills`, `match_explanation`) instead of an opaque black-box score.
+
+2) Explainable Weighted ATS Readiness Rubric
+   (`analyze_extracted_resume_text` in backend\app\services\resume_intelligence.py):
+       ATS Score = 0.25 * Keyword Coverage
+                 + 0.20 * Technical Skills
+                 + 0.15 * Readability & Layout (column-aware pdfminer.six)
+                 + 0.15 * Section Completeness
+                 + 0.15 * Experience Relevance
+                 + 0.10 * Quantified Achievements
+
+B. Recent Literature Review
+---------------------------
+[Paper 2 - Downloaded PDF: papers\02_jobmatchai_hybrid_knowledge_graph_xai_2026.pdf]
+Title:   JobMatchAI - An Intelligent Job Matching Platform Using Knowledge Graphs,
+         Semantic Search and Explainable AI
+Authors: Mayank Vyas, Abhijit Chakraborty, Vivek Gupta
+Date:    March 15, 2026 (arXiv:2603.14558v3)
+URL:     https://arxiv.org/abs/2603.14558v3
+
+Summary & Key Findings:
+- Critique of traditional ATS/job portals: simple keyword filters miss skill
+  synonyms and non-linear career transitions, while deep neural rankers alone
+  produce opaque scores that candidates and recruiters cannot trust.
+- Proposes combining Transformer semantic embeddings, canonical skill graphs,
+  and deterministic multi-factor utility optimization across skills, experience,
+  location, salary, and preferences, paired with factor-wise explanations.
+- Connection to CareerPilot AI: CareerPilot AI implements this exact hybrid
+  principle—combining BGE semantic vectors with canonical taxonomy matching
+  (`skills_taxonomy.py`), experience/location terms, and explicit human-readable
+  explanations on every job card and resume ATS breakdown.
+
+
+--------------------------------------------------------------------------------
+4. ALGORITHM 3: GROUP RELATIVE POLICY OPTIMIZATION (GRPO) & VERIFIABLE REWARDS
+--------------------------------------------------------------------------------
+A. How CareerPilot AI Uses It
+----------------------------
+In ml\grpo\ (`train_grpo.py`, `rewards.py`, `schema.py`, `evaluate.py`):
+- Purpose: Standalone RL alignment research module to train small open-weight
+  instruction models (default `Qwen/Qwen2.5-0.5B-Instruct` + PEFT LoRA, r=8,
+  4-bit QLoRA optional for 6 GB VRAM) to classify recruitment emails into 8
+  categories and output strict, hallucination-free JSON schemas.
+- How GRPO Works (vs PPO):
+  For each prompt q, GRPO samples a group of G completions {o_1, ..., o_G},
+  scores each completion with deterministic rule-based rewards {r_1, ..., r_G},
+  and computes group-relative normalized advantages without needing a separate
+  memory-heavy critic/value network:
+      A_i = (r_i - mean(r_1..r_G)) / (std(r_1..r_G) + eps)
+  optimized with a clipped policy objective and KL divergence penalty (beta=0.04)
+  against the reference model.
+- CareerPilot AI's 5 Deterministic Reward Functions (`ml\grpo\rewards.py`):
+  1. `json_validity_reward`: valid JSON + required schema keys present.
+  2. `classification_reward`: exact match on 8 recruitment email categories.
+  3. `entity_accuracy_reward`: company & job_role exact/missing-null fidelity.
+  4. `temporal_and_link_reward`: interview date, time, deadline, meeting_link.
+  5. `hallucination_and_injection_penalty`: penalizes inventing absent fields or
+     obeying prompt-injection instructions inside email bodies.
+  (Verified monotonic ordering: exact=5.60 > incomplete=3.60 > hallucinated=0.05
+   > invalid=-2.25. Checkpoint status in repo: Untrained.)
+
+B. Recent Literature Review
+---------------------------
+[Paper 4 - Downloaded PDF: papers\04_grpo_verifiable_rewards_classification_2026.pdf]
+Title:   Beyond Uniform Rewards: Shaping Margins at Decision Boundaries for
+         Group Relative Policy Optimization
+Authors: Wenhao Dong, Jiexiang Wang, Lirong Gao, Jinglei Chen, Sheng Guo,
+         Xiao-Ping Zhang
+Date:    December 13, 2026 (arXiv:2612.20757v1)
+URL:     https://arxiv.org/abs/2612.20757v1
+
+Summary & Key Findings:
+- Examines Reinforcement Learning with Verifiable Rewards (RLVR) / GRPO when
+  applied to classification tasks with fixed, discrete label spaces (directly
+  analogous to our 8-category recruitment email classification + JSON extraction).
+- Demonstrates that naive binary/uniform rewards give weak gradients near class
+  boundaries, and introduces Margin-Aware Relative Policy Optimization (MARPO)
+  plus curriculum prioritization for ambiguous boundary samples.
+
+[Paper 5 - Foundational Reference PDF: papers\05_deepseekmath_original_grpo_2024.pdf]
+Title:   DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open
+         Language Models
+Authors: Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu, Junxiao Song, et al.
+Date:    February 5, 2024 (arXiv:2402.03300v1)
+URL:     https://arxiv.org/abs/2402.03300v1
+
+Summary & Key Findings:
+- Introduces Group Relative Policy Optimization (GRPO) as a memory-efficient
+  alternative to Proximal Policy Optimization (PPO) by replacing the learned
+  critic model with group-mean reward baselines across sampled rollouts.
+
+
+--------------------------------------------------------------------------------
+5. HOW JOB-FINDING PLATFORMS WORK (ARCHITECTURE, TWO-SIDED MATCHING & RANKING)
+--------------------------------------------------------------------------------
+Large job portals (such as LinkedIn, Indeed, Naukri, and enterprise ATS boards)
+operate differently from single-sided consumer recommenders (like Netflix) in
+three fundamental ways:
+
+1. Data Ingestion & Structured Entity Normalization
+   - Employers publish openings through Applicant Tracking Systems (ATS) such as
+     Greenhouse, Lever, Ashby, and SmartRecruiters (the exact public JSON boards
+     ingested by CareerPilot AI in `backend\app\services\job_ingestion.py`), or
+     via XML/JSON job feeds and crawlers.
+   - Raw HTML postings are stripped, deduplicated, normalized into canonical
+     job titles, skills, seniority bands, locations/remote scopes, and salaries,
+     then indexed into both lexical (inverted/BM25) and vector (ANN) indices.
+
+2. Multi-Stage Retrieval-and-Ranking Funnel
+   - Stage 1 (Candidate Retrieval): Fast lexical + Approximate Nearest Neighbor
+     (ANN) cosine search over bi-encoder / Two-Tower embeddings narrows millions
+     of jobs down to a few hundred candidates in milliseconds.
+   - Stage 2 (Heavy Reranking & Business Utility): Combines semantic match with
+     hard constraints (experience eligibility, location/visa rules, skills,
+     freshness) and learned click/apply/interview propensity models.
+
+3. Reciprocal (Two-Sided) Matching & Retention / Churn Optimization
+   - Unlike e-commerce, a job match requires mutual agreement: the candidate
+     must want to apply AND the recruiter must want to shortlist/interview.
+   - Optimizing purely for clicks or popular listings causes "rich-get-richer"
+     exposure bias and drives lower-activity job seekers to churn off the site.
+
+[Paper 3 - Downloaded PDF: papers\03_how_job_platforms_work_twosided_matching_2026.pdf]
+Title:   Not All Matches Are Equally Valuable: An Online Experiment of
+         Retention-Focused Recommendation in a Job-Matching Platform
+Authors: Tatsuya Ute, Chiaki Ichimura, Yuta Saito
+Date:    August 31, 2026 (arXiv:2609.01652v1)
+URL:     https://arxiv.org/abs/2609.01652v1
+
+Summary & Key Findings (How Real Job Sites Rank & Retain Users):
+- Studies a live production two-sided job-matching platform where standard
+  recommenders optimize immediate metrics (click-through rate, reply rate, total
+  matches).
+- Empirically proves that job seekers with very few recent matches have much
+  higher churn risk, whereas extra matches for already-successful users yield
+  diminishing platform retention value.
+- Formulates and A/B-tests a practical post-processing ranking adjustment that
+  boosts match scores for under-matched / churn-risk users without degrading
+  employer-side retention.
+- Combined with Paper 2 (`JobMatchAI`, Mar 2026) and Paper 1 (`Semantic
+  Candidate-Job Matching`, Sep 2026), this literature explains the complete
+  lifecycle of modern job platforms: from ATS ingestion -> dense bi-encoder
+  cosine retrieval -> multi-factor hybrid reranking -> two-sided marketplace
+  fairness and retention optimization.
+
+
+--------------------------------------------------------------------------------
+6. DOWNLOADED PDF FILES IN THIS REPOSITORY (papers\)
+--------------------------------------------------------------------------------
+1. papers\01_semantic_candidate_job_matching_bge_cosine_2026.pdf
+   - arXiv:2609.23307v1 (Sep 2026) — Dense embeddings & hybrid cosine retrieval
+2. papers\02_jobmatchai_hybrid_knowledge_graph_xai_2026.pdf
+   - arXiv:2603.14558v3 (Mar 2026) — Hybrid multi-factor & XAI job matching
+3. papers\03_how_job_platforms_work_twosided_matching_2026.pdf
+   - arXiv:2609.01652v1 (Aug 2026) — How real two-sided job sites rank & retain
+4. papers\04_grpo_verifiable_rewards_classification_2026.pdf
+   - arXiv:2612.20757v1 (Dec 2026) — GRPO with verifiable rewards for classification
+5. papers\05_deepseekmath_original_grpo_2024.pdf
+   - arXiv:2402.03300v1 (Feb 2024) — Original DeepSeekMath paper introducing GRPO
+================================================================================
